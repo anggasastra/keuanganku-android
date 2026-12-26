@@ -1,0 +1,111 @@
+name: Build Kotlin Native APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Cache persistent release keystore
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/keuanganku-release.keystore
+          key: keuanganku-native-release-keystore-v1
+
+      - name: Prepare signing keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > app/release.keystore
+            echo "REL_STORE_FILE=$(pwd)/app/release.keystore" >> "$GITHUB_ENV"
+            echo "REL_STORE_PASS=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "REL_KEY_ALIAS=$ANDROID_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "REL_KEY_PASS=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "Using production keystore from GitHub Secrets"
+          else
+            KS="$HOME/.android/keuanganku-release.keystore"
+            if [ ! -f "$KS" ]; then
+              keytool -genkeypair -v \
+                -keystore "$KS" \
+                -storepass keuanganku2026 \
+                -alias keuanganku \
+                -keypass keuanganku2026 \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Keuanganku,OU=App,O=AnggaSastra,L=Jakarta,S=Jakarta,C=ID"
+              echo "Generated new persistent release keystore (will be cached)"
+            else
+              echo "Reusing cached persistent release keystore (same signature across releases)"
+            fi
+            echo "REL_STORE_FILE=$KS" >> "$GITHUB_ENV"
+            echo "REL_STORE_PASS=keuanganku2026" >> "$GITHUB_ENV"
+            echo "REL_KEY_ALIAS=keuanganku" >> "$GITHUB_ENV"
+            echo "REL_KEY_PASS=keuanganku2026" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed Release APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || secrets.VITE_SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || secrets.VITE_SUPABASE_ANON_KEY }}
+          APP_VERSION_NAME: ${{ github.ref_type == 'tag' && github.ref_name || '1.0.0' }}
+          APP_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          gradle assembleRelease --stacktrace
+
+      - name: Verify APK signature
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --verbose "$APK"
+          fi
+          mkdir -p release
+          SAFE_REF=$(echo "${GITHUB_REF_NAME}" | tr '/' '-')
+          cp "$APK" "release/keuanganku-native-${SAFE_REF}.apk"
+          ls -lh release
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Keuanganku-Native-APK
+          path: release/*.apk
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Keuanganku Native ${{ github.ref_name }}
+          files: release/*.apk
+          generate_release_notes: true
+          draft: false
+          prerelease: false
